@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -39,6 +40,53 @@ class FitConfig:
     # Per-task scaling, see pymc_pfn.scaling: {"y": "y", "beta": "y/x"}
     units: dict[str, str] = field(default_factory=dict)
     scale_inputs: bool = True  # False: exactly equivariant, absolute scale unseen
+    # Mixed precision: False/"off", True/"auto" (bf16 on cuda/mps, off on cpu),
+    # "bf16", or "fp16". Falls back cleanly to fp32 where unsupported.
+    amp: bool | str = False
+
+
+def _resolve_amp(
+    device: str | torch.device, amp: bool | str
+) -> tuple[str | None, torch.dtype | None]:
+    """Return ``(device_type, dtype)`` for ``torch.autocast``, or ``(None, None)``."""
+    device_type = torch.device(device).type
+    if isinstance(amp, bool):
+        mode = "auto" if amp else "off"
+    elif isinstance(amp, str):
+        mode = amp.strip().lower()
+    else:
+        raise TypeError(f"amp must be bool or str, got {type(amp).__name__}")
+
+    if mode in ("off", "none", "false", "fp32", "float32"):
+        return None, None
+    if mode in ("auto", "true"):
+        if device_type == "cuda":
+            bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            return "cuda", torch.bfloat16 if bf16_ok else torch.float16
+        if device_type == "mps":
+            return "mps", torch.bfloat16
+        return None, None
+    if mode in ("bf16", "bfloat16"):
+        if device_type == "cuda" and (
+            not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()
+        ):
+            return None, None
+        return device_type, torch.bfloat16
+    if mode in ("fp16", "float16"):
+        if device_type in ("cuda", "mps"):
+            return device_type, torch.float16
+        return None, None
+    raise ValueError(
+        f"unknown amp mode {amp!r}; use False, True/'auto', 'bf16', or 'fp16'"
+    )
+
+
+def _autocast(
+    device_type: str | None, dtype: torch.dtype | None
+) -> AbstractContextManager:
+    if device_type is None or dtype is None:
+        return nullcontext()
+    return torch.autocast(device_type=device_type, dtype=dtype)
 
 
 def _lr_factor(step: int, config: FitConfig) -> float:
@@ -48,11 +96,17 @@ def _lr_factor(step: int, config: FitConfig) -> float:
     return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
 
 
-def _holdout_loss(module: PFNModule, holdout: list[dict], seed: int) -> float:
+def _holdout_loss(
+    module: PFNModule,
+    holdout: list[dict],
+    seed: int,
+    amp_device: str | None = None,
+    amp_dtype: torch.dtype | None = None,
+) -> float:
     """Flow loss on fixed tasks with fixed noise and times, so values are comparable."""
     generator = torch.Generator().manual_seed(seed)
     module.eval()
-    with torch.no_grad():
+    with torch.no_grad(), _autocast(amp_device, amp_dtype):
         losses = [
             float(
                 flow_loss(
@@ -86,6 +140,9 @@ def fit(
     """
     config = config or FitConfig()
     device = config.device or default_device()
+    amp_device, amp_dtype = _resolve_amp(device, config.amp)
+    use_scaler = amp_device == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     out = Path(out) if out is not None else None
     checkpoint_path = out / "checkpoint.pt" if out else None
     state = None
@@ -141,6 +198,8 @@ def fit(
         module.load_state_dict(state["module"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
+        if use_scaler and state.get("scaler") is not None:
+            scaler.load_state_dict(state["scaler"])
         step, best_loss, best_state = (
             state["step"],
             state["best_loss"],
@@ -158,6 +217,7 @@ def fit(
                 "module": module.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict() if use_scaler else None,
                 "step": step,
                 "best_loss": best_loss,
                 "best_module": best_state,
@@ -168,7 +228,7 @@ def fit(
 
     def evaluate(train_loss: float) -> None:
         nonlocal best_loss, best_state
-        loss = _holdout_loss(module, holdout, config.seed)
+        loss = _holdout_loss(module, holdout, config.seed, amp_device, amp_dtype)
         if loss < best_loss:
             best_loss = loss
             best_state = {
@@ -204,18 +264,26 @@ def fit(
     module.train()
     while step < config.steps:
         p = prepare(next(stream), spec, device)
-        loss = flow_loss(
-            module,
-            p["observed"],
-            p["observed_valid"],
-            p["targets"],
-            p["target_valid"],
-            p["mask"],
-        )
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(module.parameters(), config.grad_clip)
-        optimizer.step()
+        with _autocast(amp_device, amp_dtype):
+            loss = flow_loss(
+                module,
+                p["observed"],
+                p["observed_valid"],
+                p["targets"],
+                p["target_valid"],
+                p["mask"],
+            )
+        if use_scaler:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(module.parameters(), config.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(module.parameters(), config.grad_clip)
+            optimizer.step()
         scheduler.step()
         step += 1
         running.append(float(loss.detach()))

@@ -42,6 +42,13 @@ Invariants:
   checked against it, and they may depend on the sizes only.
 - There is no NUTS reference. `evaluate(reference_tasks > 0)` raises.
 
+`BatchSimulator`:
+
+- Vectorized drop-in alternative to `Simulator`: `simulate(rng, n, **sizes)`
+  returns one dict of batched arrays with leading axis `n` (cell `(n, rows, entities)`,
+  row `(n, rows)`, entity `(n, entities)`, global `(n,)`).
+- Same `kinds`, `reject`, reproducibility, and NUTS-reference rules as `Simulator`.
+
 `Prior`, the PyMC adapter:
 
 - Every axis of an observed or target variable is named by `row_dim` or

@@ -279,6 +279,55 @@ class Simulator(TaskSource):
         return (rows or {1}).pop(), (entities or {1}).pop()
 
 
+class BatchSimulator(Simulator):
+    """A vectorized Python function used as a task generator.
+
+    Parameters
+    ----------
+    simulate
+        Called as ``simulate(rng, n, **sizes)`` with a ``numpy.random.Generator``,
+        the batch size ``n``, and one keyword argument per entry of ``sizes``.
+        Returns one dict with a batched array for every observed and target
+        variable, with leading axis ``n``: cell ``(n, rows, entities)``,
+        row ``(n, rows)``, entity ``(n, entities)``, global ``(n,)``.
+    kinds, sizes, observed, targets, reject, max_reject_factor
+        See ``Simulator`` and ``TaskSource``.
+    """
+
+    def _identity(self) -> tuple[Callable[..., Any], tuple]:
+        return self.simulate, (
+            "batch",
+            self.sizes,
+            self.observed,
+            self.targets,
+            self.kinds,
+        )
+
+    def _draw(self, n: int, sizes: dict[str, int], rng: np.random.Generator) -> Drawn:
+        task = self.simulate(rng, n, **sizes)
+        missing = [name for name in self.kinds if name not in task]
+        if missing:
+            raise KeyError(
+                f"simulate() did not return {missing}. Returned: {sorted(task)}"
+            )
+        arrays = {}
+        for name, kind in self.kinds.items():
+            arr = np.asarray(task[name], dtype=np.float32)
+            expected_ndim = _NDIM[kind] + 1
+            if arr.ndim != expected_ndim:
+                raise ValueError(
+                    f"{name!r} is a {kind} variable and needs {expected_ndim} axes "
+                    f"(including batch), got shape {arr.shape}"
+                )
+            if arr.shape[0] != n:
+                raise ValueError(
+                    f"{name!r} has batch size {arr.shape[0]}, expected {n}"
+                )
+            arrays[name] = arr
+        n_rows, n_entities = self._grid({k: v.shape[1:] for k, v in arrays.items()})
+        return Drawn(arrays, dict(self.kinds), n_rows, n_entities)
+
+
 def _prefetch(source: Iterator[TaskBatch], depth: int) -> Iterator[TaskBatch]:
     queue: Queue = Queue(maxsize=depth)
 
