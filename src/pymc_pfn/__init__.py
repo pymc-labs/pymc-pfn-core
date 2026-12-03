@@ -2,12 +2,13 @@
 
 from pymc_pfn.audit import AuditReport, PriorAuditError
 from pymc_pfn.prior import Prior
-from pymc_pfn.source import Simulator, TaskSource
+from pymc_pfn.source import BatchSimulator, Simulator, TaskSource
 from pymc_pfn.task import TaskBatch, concat
 
 __all__ = [
     "PFN",
     "AuditReport",
+    "BatchSimulator",
     "FitConfig",
     "ModelConfig",
     "Posterior",

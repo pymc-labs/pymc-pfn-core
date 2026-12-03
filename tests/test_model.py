@@ -232,3 +232,71 @@ def test_prepare_marks_only_real_values(prior):
 def test_importing_the_package_does_not_import_torch():
     code = "import sys, pymc_pfn; sys.exit('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_resolve_amp_modes():
+    from pymc_pfn.training import _resolve_amp
+
+    assert _resolve_amp("cpu", False) == (None, None)
+    assert _resolve_amp("cpu", "off") == (None, None)
+    assert _resolve_amp("cpu", True) == (None, None)
+    assert _resolve_amp("cpu", "auto") == (None, None)
+    assert _resolve_amp("cpu", "bf16") == ("cpu", torch.bfloat16)
+    assert _resolve_amp("cpu", "fp16") == (None, None)
+    assert _resolve_amp("mps", True) == ("mps", torch.bfloat16)
+    assert _resolve_amp("mps", "bf16") == ("mps", torch.bfloat16)
+    assert _resolve_amp("mps", "fp16") == ("mps", torch.float16)
+    with pytest.raises(ValueError, match="unknown amp mode"):
+        _resolve_amp("cpu", "int8")
+
+
+@pytest.mark.parametrize("amp", [False, True, "bf16", "fp16"])
+def test_fit_amp_cpu_fallback_and_modes(prior, tmp_path, amp):
+    out = tmp_path / f"run_{amp}"
+    net = pfn.fit(
+        prior,
+        config(steps=6, eval_every=3, amp=amp, device="cpu"),
+        out=out,
+        verbose=False,
+    )
+    records = [
+        json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert len(records) == 2
+    assert all(
+        np.isfinite(r["train_loss"]) and np.isfinite(r["holdout_loss"]) for r in records
+    )
+    loaded = pfn.PFN.load(out / "bundle", device="cpu")
+    draws = loaded.sample(prior.sample(2, seed=1), draws=4, steps=4)
+    assert np.isfinite(draws["beta"]).all()
+    assert net.spec.observed == loaded.spec.observed
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+@pytest.mark.parametrize("amp", [True, "bf16", "fp16"])
+def test_fit_amp_mps(prior, tmp_path, amp):
+    out = tmp_path / f"mps_{amp}"
+    pfn.fit(
+        prior,
+        config(steps=6, eval_every=3, amp=amp, device="mps"),
+        out=out,
+        verbose=False,
+    )
+    records = [
+        json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert all(
+        np.isfinite(r["train_loss"]) and np.isfinite(r["holdout_loss"]) for r in records
+    )
+    pfn.fit(
+        prior,
+        config(steps=9, eval_every=3, amp=amp, device="mps"),
+        out=out,
+        resume=True,
+        verbose=False,
+    )
+    steps = [
+        json.loads(line)["step"]
+        for line in (out / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert steps == [3, 6, 9]
