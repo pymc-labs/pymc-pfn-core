@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -33,6 +34,23 @@ class ModelConfig:
     encoder_layers: int = 4
     decoder_layers: int = 2
     ordered_rows: bool = False  # add row positions, for time series
+    repeated: Sequence[Sequence[str]] = field(default_factory=list)  # records × fields
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.repeated, (list, tuple)) or any(
+            not isinstance(row, (list, tuple)) for row in self.repeated
+        ):
+            raise ValueError("repeated must be a list or tuple of records")
+        # Checkpoints and JSON bundles must describe the same layout.
+        self.repeated = [list(row) for row in self.repeated]
+        if not self.repeated:
+            return
+        width = len(self.repeated[0])
+        if not width or any(len(row) != width for row in self.repeated):
+            raise ValueError("repeated records must have the same nonzero field count")
+        names = [name for row in self.repeated for name in row]
+        if len(set(names)) != len(names):
+            raise ValueError("each repeated channel must occur exactly once")
 
 
 def _slot(kind: str, r: int, e: int) -> tuple:
@@ -141,7 +159,14 @@ class PFNModule(nn.Module):
         super().__init__()
         d = config.d_model
         self.config = config
-        self.embed_observed = nn.Linear(2 * n_observed, d)
+        self.n_static = n_observed
+        if config.repeated:
+            self.n_fields = len(config.repeated[0])
+            self.n_static -= len(config.repeated) * self.n_fields
+            self.embed_record = nn.Sequential(
+                nn.Linear(2 * self.n_fields, d), nn.GELU(), nn.Linear(d, d)
+            )
+        self.embed_observed = nn.Linear(2 * self.n_static + bool(config.repeated), d)
         self.token_type = nn.Embedding(4, d)
         self.encoder = nn.ModuleList(
             Block(d, config.n_heads) for _ in range(config.encoder_layers)
@@ -156,9 +181,22 @@ class PFNModule(nn.Module):
 
     def encode(self, observed: Tensor, observed_valid: Tensor, mask: Tensor) -> Tensor:
         """``observed`` and ``observed_valid`` are (B, R+1, E+1, n_observed)."""
-        valid = observed_valid.to(observed.dtype)
-        x = self.embed_observed(torch.cat([observed * valid, valid], dim=-1))
         r, e = observed.shape[1] - 1, observed.shape[2] - 1
+        clean = observed.masked_fill(~observed_valid, 0)
+        static = [clean[..., : self.n_static], observed_valid[..., : self.n_static]]
+        if self.config.repeated:
+            # Only cells contain records. A valid zero is still an observation.
+            shape = (len(self.config.repeated), self.n_fields)
+            valid = observed_valid[:, :r, :e, self.n_static :].unflatten(-1, shape)
+            values = clean[:, :r, :e, self.n_static :].unflatten(-1, shape)
+            keep = valid.any(dim=-1, keepdim=True)
+            records = self.embed_record(torch.cat([values, valid], dim=-1))
+            pooled = records.masked_fill(~keep, 0).sum(dim=-2)
+            count = keep.sum(dim=-2, dtype=observed.dtype)
+            static.append(F.pad(count, (0, 0, 0, 1, 0, 1)))
+        x = self.embed_observed(torch.cat(static, dim=-1))
+        if self.config.repeated:
+            x[:, :r, :e] += pooled
         types = torch.zeros((r + 1, e + 1), dtype=torch.long, device=observed.device)
         types[:r, e] = 1
         types[r, :e] = 2

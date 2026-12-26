@@ -24,6 +24,9 @@ import numpy as np
 from pymc_pfn.task import KINDS, TaskBatch, concat
 
 Reject = Callable[[dict[str, np.ndarray]], bool]
+MaskFn = Callable[
+    [dict[str, np.ndarray], np.random.Generator], Mapping[str, np.ndarray]
+]
 Simulate = Callable[..., Mapping[str, Any]]
 
 _NDIM = {"cell": 2, "row": 1, "entity": 1, "global": 0}
@@ -62,6 +65,7 @@ class TaskSource:
         targets: Sequence[str],
         reject: Reject | None = None,
         max_reject_factor: int = 20,
+        observed_mask: MaskFn | None = None,
     ) -> None:
         self.sizes = {k: sorted({int(v) for v in vals}) for k, vals in sizes.items()}
         if any(not v or v[0] < 1 for v in self.sizes.values()):
@@ -74,6 +78,7 @@ class TaskSource:
             raise ValueError("a variable cannot be both observed and a target")
         self.reject = reject
         self.max_reject_factor = max_reject_factor
+        self.observed_mask = observed_mask
         self.n_drawn = 0
         self.n_rejected = 0
 
@@ -133,6 +138,23 @@ class TaskSource:
                 )
 
         arrays = {k: np.concatenate(v)[:n] for k, v in kept.items()}
+        obs_mask: dict[str, np.ndarray] = {}
+        if self.observed_mask is not None:
+            for i in range(n):
+                task = {k: arrays[k][i] for k in self.observed}
+                for k, arr in self.observed_mask(task, rng).items():
+                    valid = np.asarray(arr)
+                    if k not in task:
+                        raise KeyError(f"observed_mask returned unknown key {k!r}")
+                    if valid.dtype != bool:
+                        raise TypeError(f"observed_mask[{k!r}] must have dtype bool")
+                    if valid.shape != task[k].shape:
+                        raise ValueError(
+                            f"observed_mask[{k!r}] must have shape {task[k].shape}"
+                        )
+                    if k not in obs_mask:
+                        obs_mask[k] = np.ones_like(arrays[k], dtype=bool)
+                    obs_mask[k][i] = valid
         return TaskBatch(
             observed={k: arrays[k] for k in self.observed},
             targets={k: arrays[k] for k in self.targets},
@@ -140,6 +162,7 @@ class TaskSource:
             entity_mask=np.ones((n, drawn.n_entities), dtype=bool),
             kinds=dict(drawn.kinds),
             sizes=[dict(sizes) for _ in range(n)],
+            observed_mask=obs_mask,
         )
 
     def sample(self, n: int, seed: int = 0, group_size: int = 16) -> TaskBatch:
@@ -173,6 +196,8 @@ class TaskSource:
         function, declared = self._identity()
         try:
             source = inspect.getsource(function)
+            if self.observed_mask is not None:
+                source = f"{source}\n{inspect.getsource(self.observed_mask)}"
         except (OSError, TypeError):
             return None
         return hashlib.sha256(f"{source}\n{declared!r}".encode()).hexdigest()[:16]
@@ -214,6 +239,7 @@ class Simulator(TaskSource):
         kinds: Mapping[str, str],
         reject: Reject | None = None,
         max_reject_factor: int = 20,
+        observed_mask: MaskFn | None = None,
     ) -> None:
         super().__init__(
             sizes=sizes,
@@ -221,6 +247,7 @@ class Simulator(TaskSource):
             targets=targets,
             reject=reject,
             max_reject_factor=max_reject_factor,
+            observed_mask=observed_mask,
         )
         names = self.observed + self.targets
         missing = [n for n in names if n not in kinds]

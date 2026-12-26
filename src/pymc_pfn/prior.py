@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from pymc_pfn.source import Drawn, Reject, TaskSource
+from pymc_pfn.source import Drawn, MaskFn, Reject, TaskSource
 
 
 class _Compiled:
@@ -118,6 +118,7 @@ class Prior(TaskSource):
         prefix_rows: str | None = None,
         reject: Reject | None = None,
         max_reject_factor: int = 20,
+        observed_mask: MaskFn | None = None,
     ) -> None:
         super().__init__(
             sizes=sizes,
@@ -125,6 +126,7 @@ class Prior(TaskSource):
             targets=targets,
             reject=reject,
             max_reject_factor=max_reject_factor,
+            observed_mask=observed_mask,
         )
         if prefix_rows is not None and prefix_rows not in self.sizes:
             raise KeyError(f"prefix_rows={prefix_rows!r} is not a key of sizes")

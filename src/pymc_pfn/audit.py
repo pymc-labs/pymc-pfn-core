@@ -99,7 +99,7 @@ def audit(
             mask = batch.mask(name)
             values = arr[mask].astype(np.float64)
             finite = values[np.isfinite(values)]
-            frac_nonfinite = 1.0 - len(finite) / max(len(values), 1)
+            frac_nonfinite = 1.0 - len(finite) / len(values) if len(values) else 0.0
             binary = len(finite) > 0 and bool(np.isin(finite, (0.0, 1.0)).all())
             stats = VariableStats(
                 name=name,
@@ -117,6 +117,8 @@ def audit(
             )
             variables.append(stats)
 
+            if len(values) == 0:
+                warns.append(f"{name}: has no active values in {n} tasks")
             if frac_nonfinite > 0:
                 errors.append(
                     f"{name}: {frac_nonfinite:.2%} of values are NaN or infinite"

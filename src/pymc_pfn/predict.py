@@ -59,19 +59,50 @@ class Spec:
         With ``units`` they describe the batch after per-task scaling.
         """
         units = dict(units or {})
-        scaling.validate(units, list(batch.observed), list(batch.targets), batch.kinds)
+        records = [k for record in config.repeated for k in record]
+        repeated = set(records)
+        for k in records:
+            if k not in batch.observed:
+                raise KeyError(f"repeated channel {k!r} is not observed")
+            if batch.kinds[k] != "cell":
+                raise ValueError(f"repeated channel {k!r} must be a cell variable")
+        scaling.validate(
+            units, list(batch.observed), list(batch.targets), batch.kinds, repeated
+        )
         scaled, _ = scaling.apply(batch, units, batch.kinds, scale_inputs)
-        names = [*scaled.observed, *scaled.targets]
+        static = [k for k in scaled.observed if k not in repeated]
+        names = [*static, *records, *scaled.targets]
+        mean, std = {}, {}
+        # A column is one feature across all slots, even if some slots are empty.
+        groups = [(k,) for k in (*static, *scaled.targets)]
+        groups.extend(zip(*config.repeated, strict=True))
+        for group in groups:
+            if group[0] not in repeated:
+                values = scaled.active(group[0])
+            else:
+                values = np.concatenate(
+                    [scaled.active(k) for k in group], dtype=np.float64
+                )
+            if not values.size:
+                raise ValueError(
+                    f"cannot normalize {group}: no active values in normalization batch"
+                )
+            center, scale = float(values.mean()), max(float(values.std()), STD_FLOOR)
+            for k in group:
+                mean[k], std[k] = center, scale
+        model = asdict(config)
+        if not records:
+            del model["repeated"]  # flat bundles remain readable by older releases
         return cls(
             observed=list(batch.observed),
             targets=list(batch.targets),
             kinds={k: scaled.kinds[k] for k in names},
-            mean={k: float(scaled.active(k).mean()) for k in names},
-            std={k: max(float(scaled.active(k).std()), STD_FLOOR) for k in names},
-            model=asdict(config),
+            mean=mean,
+            std=std,
+            model=model,
             prior_fingerprint=fingerprint,
             units=units,
-            inputs=list(scaled.observed),
+            inputs=[*static, *records],
             scale_inputs=scale_inputs,
         )
 
@@ -102,25 +133,30 @@ def _prepare(
     r, e = batch.n_rows, batch.n_entities
 
     def grid(names: list[str], source: dict[str, np.ndarray]) -> tuple:
-        arrays = {
-            k: torch.as_tensor(
-                (source[k] - spec.mean[k]) / spec.std[k], dtype=torch.float32
-            )
-            for k in names
-        }
-        return to_grid(arrays, names, spec.kinds, r, e)
+        arrays, masks = {}, {}
+        for k in names:
+            valid = batch.mask(k)
+            # Avoid arithmetic on missing values, including NaNs and extreme fills.
+            z = np.zeros_like(source[k], dtype=np.float32)
+            np.subtract(source[k], spec.mean[k], out=z, where=valid)
+            z /= spec.std[k]
+            arrays[k] = torch.from_numpy(z)
+            masks[k] = torch.as_tensor(valid)
+        return to_grid(arrays, names, spec.kinds, r, e)[0], to_grid(
+            masks, names, spec.kinds, r, e
+        )[0]
 
     mask = token_mask(
         torch.as_tensor(batch.row_mask), torch.as_tensor(batch.entity_mask)
     )
-    observed, present = grid(spec.inputs, batch.observed)
+    observed, observed_valid = grid(spec.inputs, batch.observed)
     out = {
         "mask": mask,
         "observed": observed,
-        "observed_valid": present[None] & mask[..., None],
+        "observed_valid": observed_valid,
     }
     if batch.targets:
-        out["targets"], present = grid(spec.targets, batch.targets)
+        out["targets"], out["target_valid"] = grid(spec.targets, batch.targets)
     else:
         present = to_grid(
             {
@@ -132,7 +168,7 @@ def _prepare(
             r,
             e,
         )[1]
-    out["target_valid"] = present[None] & mask[..., None]
+        out["target_valid"] = present[None] & mask[..., None]
     return {k: v.to(device) for k, v in out.items()}
 
 
@@ -242,7 +278,13 @@ class PFN:
             part = batch[t0 : t0 + task_chunk]
             scaled, factors = spec.scale(
                 TaskBatch(
-                    part.observed, {}, part.row_mask, part.entity_mask, part.kinds
+                    part.observed,
+                    {},
+                    part.row_mask,
+                    part.entity_mask,
+                    part.kinds,
+                    part.sizes,
+                    part.observed_mask,
                 )
             )
             prep = _prepare(scaled, spec, self.device)
@@ -277,7 +319,12 @@ class PFN:
         return out
 
     def predict(
-        self, observed: dict[str, np.ndarray], draws: int = 1000, **kwargs
+        self,
+        observed: dict[str, np.ndarray],
+        draws: int = 1000,
+        *,
+        observed_mask: dict[str, np.ndarray] | None = None,
+        **kwargs,
     ) -> Posterior:
         """Posterior draws for one dataset given as unbatched arrays.
 
@@ -304,12 +351,16 @@ class PFN:
                 )
             r, e = rows or r, ents or e
         r, e = r or 1, e or 1
+        batched_mask = {
+            k: np.asarray(v)[None] for k, v in (observed_mask or {}).items()
+        }
         batch = TaskBatch(
             observed={k: v[None] for k, v in arrays.items()},
             targets={},
             row_mask=np.ones((1, r), dtype=bool),
             entity_mask=np.ones((1, e), dtype=bool),
             kinds={k: spec.kinds[k] for k in spec.observed},
+            observed_mask=batched_mask,
         )
         return Posterior(
             {k: v[0] for k, v in self.sample(batch, draws=draws, **kwargs).items()}

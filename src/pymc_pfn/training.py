@@ -99,6 +99,8 @@ def fit(
     torch.manual_seed(config.seed)
     if state is not None:
         spec = Spec(**state["spec"])
+        if ModelConfig(**spec.model).repeated != config.model.repeated:
+            raise ValueError("repeated channels differ from the checkpoint")
         holdout_batch = TaskBatch.load(out / "holdout.npz")
     else:
         spec = Spec.from_batch(
