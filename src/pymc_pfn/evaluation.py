@@ -54,13 +54,16 @@ class Symmetry:
     """A transformation that leaves the prior unchanged.
 
     If ``observed`` is applied to the data, the posterior must change by
-    ``targets``. Both functions map a dict of arrays to a dict of arrays and
-    must broadcast over leading axes, since targets carry a draw axis.
+    ``targets``. Transformations map a dict of arrays to a dict of arrays
+    and must broadcast over leading axes, since targets carry a draw axis.
+    For explicitly masked observations, ``observed_mask`` must transform
+    validity alongside values. Use the identity for pointwise changes.
     """
 
     name: str
     observed: Callable[[Arrays], Arrays]
     targets: Callable[[Arrays], Arrays]
+    observed_mask: Callable[[Arrays], Arrays] | None = None
 
 
 @dataclass
@@ -116,7 +119,9 @@ class Report:
             lines += ["", f"Stress family {name!r} ({section['n_tasks']} tasks)"]
             lines += _accuracy_table(section["accuracy"])
             lines += [
-                f"  input {k}: mean {v['z_mean']:+.2f}, sd {v['z_sd']:.2f} in training units, "
+                f"  input {k}: no active values"
+                if v["z_mean"] is None
+                else f"  input {k}: mean {v['z_mean']:+.2f}, sd {v['z_sd']:.2f} in training units, "
                 f"{v['frac_beyond_4sd']:.1%} beyond 4 sd"
                 for k, v in section["support"].items()
             ]
@@ -285,6 +290,9 @@ def _trim(batch: TaskBatch, r: int, e: int) -> TaskBatch:
         entity_mask=batch.entity_mask[:, :e],
         kinds=dict(batch.kinds),
         sizes=list(batch.sizes),
+        observed_mask={
+            k: cut(v, batch.kinds[k]) for k, v in batch.observed_mask.items()
+        },
     )
 
 
@@ -322,10 +330,29 @@ def _target_mask(batch: TaskBatch, name: str, kinds: Mapping[str, str]) -> np.nd
     return TaskBatch({}, {}, batch.row_mask, batch.entity_mask, dict(kinds)).mask(name)
 
 
-def _blind(batch: TaskBatch) -> TaskBatch:
-    """The batch without its targets, as handed to baselines."""
+def _blind(batch: TaskBatch, symmetry: Symmetry | None = None) -> TaskBatch:
+    """Remove targets and optionally transform observations and their validity."""
+    observed = batch.observed
+    masks = batch.observed_mask
+    if symmetry is not None:
+        if symmetry.observed_mask is not None:
+            # Include implicit validity so a swap can move a mask to a previously
+            # fully observed channel.
+            masks = symmetry.observed_mask({k: batch.mask(k) for k in observed})
+        elif masks:
+            raise ValueError(
+                f"symmetry {symmetry.name!r} needs an observed_mask transform "
+                "for masked observations; use lambda m: m if validity is unchanged"
+            )
+        observed = symmetry.observed(dict(observed))
     return TaskBatch(
-        batch.observed, {}, batch.row_mask, batch.entity_mask, batch.kinds, batch.sizes
+        observed,
+        {},
+        batch.row_mask,
+        batch.entity_mask,
+        batch.kinds,
+        batch.sizes,
+        dict(masks),
     )
 
 
@@ -416,13 +443,17 @@ def nuts_posterior(
     data = {}
     for name in prior.observed:
         kind = batch.kinds[name]
-        value = batch.observed[name][index]
-        value = {
+        slicer = {
             "cell": lambda v: v[:r, :e],
             "row": lambda v: v[:r],
             "entity": lambda v: v[:e],
             "global": lambda v: v,
-        }[kind](value)
+        }[kind]
+        if not bool(np.all(slicer(batch.mask(name)[index]))):
+            raise ValueError(
+                f"nuts_posterior does not support per-observation missingness in {name!r}"
+            )
+        value = slicer(batch.observed[name][index])
         dims = list(model.named_vars_to_dims.get(name, ()))
         data[name] = np.transpose(value, [order(name).index(d) for d in dims])
     try:
@@ -661,12 +692,20 @@ def evaluate(
         support = {}
         as_seen = net.spec.scale(stress_batch)[0]  # what the network receives
         for key in net.spec.inputs:
-            z = (as_seen.active(key) - net.spec.mean[key]) / net.spec.std[key]
-            support[key] = {
-                "z_mean": float(z.mean()),
-                "z_sd": float(z.std()),
-                "frac_beyond_4sd": float((np.abs(z) > 4).mean()),
-            }
+            active_vals = as_seen.active(key)
+            if active_vals.size == 0:
+                support[key] = {
+                    "z_mean": None,
+                    "z_sd": None,
+                    "frac_beyond_4sd": None,
+                }
+            else:
+                z = (active_vals - net.spec.mean[key]) / net.spec.std[key]
+                support[key] = {
+                    "z_mean": float(z.mean()),
+                    "z_sd": float(z.std()),
+                    "frac_beyond_4sd": float((np.abs(z) > 4).mean()),
+                }
         stress_section[name] = {
             "n_tasks": len(stress_batch),
             "accuracy": stress_accuracy,
@@ -680,8 +719,7 @@ def evaluate(
         base = sample_grouped(net, subset, **sample_kwargs)
         other_seed = sample_grouped(net, subset, **{**sample_kwargs, "seed": seed + 1})
         for symmetry in symmetries:
-            moved = _blind(subset)
-            moved.observed = symmetry.observed(dict(subset.observed))
+            moved = _blind(subset, symmetry)
             expected = symmetry.targets(dict(base))
             actual = sample_grouped(net, moved, **sample_kwargs)
             rows = {}

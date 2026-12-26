@@ -15,6 +15,7 @@ A batch of B tasks padded to R rows and E entities.
 | `entity_mask` | `bool (B, E)` | True for real entities |
 | `kinds` | `dict[str, str]` | variable name to `cell`, `row`, `entity` or `global` |
 | `sizes` | `list[dict[str, int]]` | builder arguments of each task |
+| `observed_mask` | `dict[str, bool array]` | optional validity arrays shaped like the corresponding observations |
 
 Array shape by kind: `cell` (B, R, E), `row` (B, R), `entity` (B, E),
 `global` (B,). Axis order is always rows before entities, whatever order the
@@ -23,6 +24,10 @@ model declared.
 Invariants:
 
 - Padded values are zero and carry no information. Use `batch.mask(name)`.
+- `batch.mask(name)` intersects the row and entity masks with any explicit
+  observation mask. Omitted masks mean fully observed at real positions.
+  Missing observations can contain NaNs. They never hide a target. Slicing,
+  concatenation and saved batches preserve validity.
 - All variables of one task come from one joint draw of the model.
 - A fresh `Prior` with the same seed returns the same batch. A `Simulator`
   returns the same batch for the same seed on a used object too.
@@ -51,10 +56,18 @@ Invariants:
 - `reject` changes the effective prior for every source. `n_drawn` and
   `n_rejected` count it, and the audit reports the rate.
 
+Both sources accept `observed_mask=fn`. For each accepted task,
+`fn(observed, rng)` receives only unbatched observations and returns a
+mapping of observation names to boolean arrays. `PFN.predict` accepts the
+same unbatched mapping directly. The built-in NUTS comparison does not
+support missing observations; use a reference model with matching support.
+
 ## 3. Audit
 
 `audit()` of a task source returns an `AuditReport`. It is an error when a target is
-constant or any declared variable contains NaN or infinite values. It is a
+constant or a valid value is NaN or infinite. Empty observations trigger a
+warning. Normalisation requires valid data for each static channel and each
+repeated field across all its slots. It is a
 warning when a binary target is rarer than `min_prevalence`, when an allowed
 size is never drawn, or when `reject` discards more than `max_rejection_rate`.
 
@@ -78,6 +91,29 @@ Each variable has its own channel. Invariants, all tested:
 - Targets are generated jointly. Draw i of one target belongs to draw i of
   every other target.
 
+### Exchangeable measurements within cells
+
+```python
+model = ModelConfig(
+    repeated=[["reading_0", "temperature_0"], ["reading_1", "temperature_1"]]
+)
+config = FitConfig(model=model)
+```
+
+Each inner list names one record, in the same field order. Lists and tuples
+are equivalent, including when resuming from a checkpoint. Names must be
+distinct observed cell channels. The encoder shares normalisation per field
+across slots and embeds each record's values and validity bits together.
+A record counts if any field is valid. Mask **every** field of an absent
+record, including its context. A valid zero is an observation. The sum of
+record embeddings and the record count enter the cell alongside the
+remaining, static channels. Permuting complete records and masks independently
+in each cell preserves the predictions up to floating-point roundoff.
+
+Leave ordered observations out of `repeated`. The setting does not change
+`ordered_rows`. Repeated channels cannot use or define per-task `units`.
+Omit `repeated` to keep the flat encoder.
+
 ## 5. Bundle
 
 A directory with `model.safetensors` and `spec.json`. The spec holds variable
@@ -88,6 +124,9 @@ format version is an error.
 Per-task scaling is part of the spec: `units`, `scale_inputs` and `inputs`
 (the observed variables plus the derived scale inputs). A bundle without
 these fields loads as unscaled.
+A model without `repeated` loads with its original flat weights. A grouped
+bundle stores the record layout in the model configuration and requires a
+reader that supports it. Observation masks belong to the data, not the bundle.
 
 ## 6. Per-task scaling
 
@@ -97,6 +136,8 @@ its own units before the network sees it.
 - A unit is an observed variable or a ratio of two. Its scale is the
   standard deviation over the real values of one task: one per task for row
   and entity variables, one per entity for cell variables.
+  Missing values do not contribute. With no valid reference the scale is
+  one and its derived inputs are marked missing.
 - An observed variable whose unit is itself is centred and scaled. Any other
   variable with a unit is divided by the scale and not shifted. A target
   that moves when an observed variable is shifted, such as an intercept,
@@ -152,6 +193,11 @@ Rules:
 - Scale and shift invariance are not asserted. A proper prior is not
   invariant to them, and the network standardises with fixed statistics. A
   symmetry is checked only when the user states it with `Symmetry`.
+- For batches with explicit observation masks, supply `Symmetry(observed_mask=...)`
+  as well as the value and target transforms. It receives boolean validity
+  arrays for **all** observed channels, including those with implicit masks.
+  For a permutation, apply the same permutation to values and validity.
+  For a sign flip or other pointwise change, use `observed_mask=lambda m: m`.
 - A report without flags is not a proof. It says that the checks which were
   run did not fail.
 

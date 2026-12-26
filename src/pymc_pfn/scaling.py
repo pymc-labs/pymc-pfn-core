@@ -38,13 +38,21 @@ def _references(expression: str) -> list[str]:
 
 
 def validate(
-    units: Mapping[str, str], observed: list[str], targets: list[str], kinds: dict
+    units: Mapping[str, str],
+    observed: list[str],
+    targets: list[str],
+    kinds: dict,
+    repeated: set[str] | None = None,
 ) -> None:
     """Raise if ``units`` cannot be applied to variables of these kinds."""
     for name, expression in units.items():
         if name not in observed and name not in targets:
             raise KeyError(f"units names {name!r}, which is not a declared variable")
         for ref in _references(expression):
+            if repeated and (name in repeated or ref in repeated):
+                raise ValueError(
+                    "per-task units cannot depend on or scale repeated channels"
+                )
             if ref not in observed:
                 raise KeyError(
                     f"unit of {name!r} refers to {ref!r}, which is not observed"
@@ -70,16 +78,17 @@ def derived_kinds(units: Mapping[str, str], kinds: Mapping[str, str]) -> dict[st
     return out
 
 
-def _moments(batch: TaskBatch, ref: str) -> tuple[np.ndarray, np.ndarray]:
-    """Mean and sd of ``ref`` per task, per entity for a cell variable."""
-    values = batch.observed[ref].astype(np.float64)
+def _moments(batch: TaskBatch, ref: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mean, sd, and valid count of ``ref`` per task, per entity for a cell variable."""
     mask = batch.mask(ref)
+    values = np.where(mask, batch.observed[ref], 0.0).astype(np.float64)
     axis = 1  # rows for cell and row variables, entities for entity variables
-    count = np.maximum(mask.sum(axis=axis), 1)
-    mean = (values * mask).sum(axis=axis) / count
-    centred = (values - np.expand_dims(mean, axis)) * mask
+    raw_count = mask.sum(axis=axis)
+    count = np.maximum(raw_count, 1)
+    mean = values.sum(axis=axis) / count
+    centred = np.where(mask, values - np.expand_dims(mean, axis), 0.0)
     sd = np.sqrt((centred**2).sum(axis=axis) / count)
-    return mean, np.where(sd > MIN_SCALE, sd, 1.0)
+    return mean, np.where(sd > MIN_SCALE, sd, 1.0), raw_count
 
 
 def _broadcast(stat: np.ndarray, kind: str) -> np.ndarray:
@@ -120,21 +129,38 @@ def apply(
         store = observed if name in observed else targets
         if name not in store:
             continue
-        values, mask = store[name].astype(np.float64), batch.mask(name)
+        mask = batch.mask(name)
+        values = np.where(mask, store[name], 0.0).astype(np.float64)
         if refs == [name]:
-            values = values - _broadcast(moments[name][0], kinds[name])
-        store[name] = (values / factor * mask).astype(np.float32)
+            values = np.where(
+                mask, values - _broadcast(moments[name][0], kinds[name]), 0.0
+            )
+        store[name] = np.where(mask, values / factor, 0.0).astype(np.float32)
 
+    mask_out = dict(batch.observed_mask)
     extras = derived_kinds(units, kinds) if scale_inputs else {}
     for extra, kind in extras.items():
         ref = extra[extra.index("[") + 1 : -1]
-        mean, sd = moments[ref]
+        mean, sd, raw_count = moments[ref]
         values = np.log(sd) if extra.startswith("log_scale") else mean / sd
         if kind == "entity":
-            values = values * batch.entity_mask
+            valid_extra = (raw_count > 0) & batch.entity_mask
+            has_real_missing = bool(((raw_count == 0) & batch.entity_mask).any())
+        else:
+            valid_extra = raw_count > 0
+            has_real_missing = bool((raw_count == 0).any())
+        values = np.where(valid_extra, values, 0.0)
         observed[extra] = values.astype(np.float32)
         kinds_out[extra] = kind
+        if has_real_missing:
+            mask_out[extra] = valid_extra
     scaled = TaskBatch(
-        observed, targets, batch.row_mask, batch.entity_mask, kinds_out, batch.sizes
+        observed,
+        targets,
+        batch.row_mask,
+        batch.entity_mask,
+        kinds_out,
+        batch.sizes,
+        mask_out,
     )
     return scaled, factors
