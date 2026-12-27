@@ -30,10 +30,12 @@ def nets():
     result = {}
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(12)
-        for total in (False, True):
-            batch = toy.source(total=total).sample(16, seed=617)
+        for arm in (False, True, toy.LOGIT):
+            batch = toy.source(total=arm is True, logit=arm == toy.LOGIT).sample(
+                16, seed=617
+            )
             spec = Spec.from_batch(batch, cfg, None)
-            result[total] = pfn.PFN(PFNModule(len(spec.inputs), 1, cfg), spec, "cpu")
+            result[arm] = pfn.PFN(PFNModule(len(spec.inputs), 1, cfg), spec, "cpu")
     return result
 
 
@@ -158,9 +160,10 @@ def test_empty_panel_retains_shared_prior():
     np.testing.assert_allclose(exact["cov"], expected, rtol=0, atol=1e-10)
 
 
-@pytest.mark.parametrize("total", [False, True])
-def test_shuffle_complete_records_and_reload(tmp_path, nets, total):
-    panel = toy.source(total=total).sample(1, seed=73)
+@pytest.mark.parametrize("arm", [False, True, toy.LOGIT])
+def test_shuffle_complete_records_and_reload(tmp_path, nets, arm):
+    total, logit = arm is True, arm == toy.LOGIT
+    panel = toy.source(total=total, logit=logit).sample(1, seed=73)
     shuffled = panel[:]
     rng = np.random.default_rng(12)
     for entity in range(panel.n_entities):
@@ -175,19 +178,90 @@ def test_shuffle_complete_records_and_reload(tmp_path, nets, total):
         return toy.inputs(data, total=True).observed[toy.TOTAL]
 
     np.testing.assert_array_equal(feature(panel), feature(shuffled))
-    net = nets[total]
-    before = toy.predict(net, panel, total=total, **DRAW)
+    net = nets[arm]
+    args = dict(total=total, logit=logit, **DRAW)
+    before = toy.predict(net, panel, **args)
     assert np.isfinite(before).all()
     np.testing.assert_allclose(
-        toy.predict(net, shuffled, total=total, **DRAW), before, atol=1e-5, rtol=1e-5
+        toy.predict(net, shuffled, **args), before, atol=1e-5, rtol=1e-5
     )
     net.save(tmp_path)
     loaded = pfn.PFN.load(tmp_path, "cpu")
-    np.testing.assert_array_equal(
-        toy.predict(loaded, panel, total=total, **DRAW), before
-    )
+    np.testing.assert_array_equal(toy.predict(loaded, panel, **args), before)
     with pytest.raises(ValueError, match="schema"):
         toy.predict(loaded, panel, total=not total, **DRAW)
+
+
+def test_logit_draws_keep_alignment_padding_and_invalid_values(nets):
+    net = nets[toy.LOGIT]
+    panel = toy.sentinel()
+    for mask in panel.observed_mask.values():
+        mask.fill(False)
+    panel.entity_mask[0, 3] = False
+    raw = net.sample(toy.inputs(panel, total=False, logit=True), **DRAW)[toy.LOGIT][0]
+    got = toy.predict(net, panel, total=False, logit=True, **DRAW)
+    real = panel.entity_mask[0]
+    np.testing.assert_allclose(got[:, real], 1 / (1 + np.exp(-raw[:, real])), atol=1e-7)
+    assert not got[:, ~real].any()
+    for logit, wrong in [(True, nets[False]), (False, net)]:
+        with pytest.raises(ValueError, match="schema"):
+            toy.predict(wrong, panel, total=False, logit=logit, **DRAW)
+    with np.errstate(over="raise"):
+        p = toy.probabilities([-1000, 0, 1000, np.inf, -np.inf, np.nan])
+    np.testing.assert_array_equal(p, [0, 0.5, 1, np.inf, -np.inf, np.nan])
+
+
+def test_sparse_training_preserves_raw_tasks_and_supervision():
+    ordinary = toy.source(total=False, logit=True)
+    sparse = toy.source(total=False, logit=True, sparse=True)
+    base = toy.source(total=False).sample(32, seed=8)
+    for src in (ordinary, sparse):
+        raw = src.sample(32, seed=8)
+        np.testing.assert_allclose(
+            toy.probabilities(raw.targets[toy.LOGIT]),
+            base.targets["p"],
+            atol=2e-7,
+            rtol=0,
+        )
+        for k in toy.FIELDS:
+            np.testing.assert_array_equal(raw.observed[k], base.observed[k])
+            np.testing.assert_array_equal(raw.mask(k), base.mask(k))
+    plain, thinned, replay = [
+        src.stream(32, seed=92) for src in (ordinary, sparse, sparse)
+    ]
+    seen = set()
+    for _ in range(4):
+        full, part, again = next(plain), next(thinned), next(replay)
+        np.testing.assert_array_equal(part.targets[toy.LOGIT], full.targets[toy.LOGIT])
+        assert part.mask(toy.LOGIT).all()
+        visible = np.logical_or.reduce([part.mask(n)[:, 0] for _, n in toy.RECORDS])
+        changed = visible.sum(axis=1) <= 2
+        assert changed.sum() == 8
+        seen.update(visible[changed].sum(axis=1))
+        for k in toy.FIELDS:
+            np.testing.assert_array_equal(part.mask(k), again.mask(k))
+            np.testing.assert_array_equal(part.mask(k), full.mask(k) & visible[:, None])
+    assert seen == {0, 1, 2}
+
+
+def test_sparse_evaluation_uses_only_visible_denominators():
+    panel = toy.source(total=False).sample(32, seed=91)
+    other = panel[:]
+    other.targets.clear()
+    for y, _ in toy.RECORDS:
+        other.observed[y].fill(0)
+    for batch in (panel, other):
+        toy.thin(batch, np.random.default_rng(6), training=False)
+    for key in toy.FIELDS:
+        np.testing.assert_array_equal(panel.mask(key), other.mask(key))
+    informative = np.logical_or.reduce([panel.mask(y)[:, 0] for y, _ in toy.RECORDS])
+    assert set(informative.sum(axis=1)) == {1, 2}
+    assert panel.mask("p").all()
+    empty = toy.sentinel()
+    for mask in empty.observed_mask.values():
+        mask.fill(False)
+    with pytest.raises(ValueError, match="informative"):
+        toy.thin(empty, np.random.default_rng(6), training=False)
 
 
 def test_incompatible_same_width_schemas(nets):
