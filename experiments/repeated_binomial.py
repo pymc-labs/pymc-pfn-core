@@ -1,6 +1,8 @@
 """Compare grouped binomial bundles with and without a static trial total.
 
 Use source(total=False/True) and ModelConfig(repeated=RECORDS) for the two arms.
+For log-odds targets use source(total=False, logit=True) and predict(...,
+total=False, logit=True). Add sparse=True to the source for training-only thinning.
 Run: uv run python experiments/repeated_binomial.py BASELINE_BUNDLE TOTAL_BUNDLE
 The CLI scores existing weights on synthetic panels only; it never fits a model.
 """
@@ -17,13 +19,16 @@ import pymc_pfn as pfn
 RECORDS = [[f"y_{i}", f"n_{i}"] for i in range(6)]
 FIELDS = [k for pair in RECORDS for k in pair]
 TOTAL = "log1p_trials_v1"
+LOGIT = "logit_p"
 
 
-def _kinds(total):
+def _kinds(total, logit=False):
     kinds = dict.fromkeys(FIELDS, "cell")
     if total:
         kinds[TOTAL] = "entity"
-    kinds["p"] = "entity"
+    if total and logit:
+        raise ValueError("log-odds arms do not use a static total")
+    kinds[LOGIT if logit else "p"] = "entity"
     return kinds
 
 
@@ -46,7 +51,44 @@ def _mask(observed, rng):
     return {k: ~np.isnan(observed[k]) for k in FIELDS}
 
 
-def source(*, total, entities=12):
+def thin(batch, rng, *, training):
+    """In place on a fresh simulator batch. Never select by outcomes or targets."""
+    if training:
+        if len(batch) % 4:
+            raise ValueError("sparse training needs a batch size divisible by four")
+        rows = rng.choice(len(batch), len(batch) // 4, replace=False)
+    else:
+        rows = np.arange(len(batch))
+    informative = np.logical_or.reduce(
+        [(batch.mask(n) & (batch.observed[n] > 0)).any(axis=1) for _, n in RECORDS]
+    )
+    keep = np.zeros((len(rows), batch.n_entities), dtype=bool)
+    for i, row in enumerate(rows):
+        available = np.flatnonzero(informative[row])
+        count = rng.integers(0 if training else 1, 3)
+        if not training and count > len(available):
+            raise ValueError("not enough informative entities for sparse evaluation")
+        keep[i, rng.choice(available, min(count, len(available)), replace=False)] = True
+    for key in FIELDS:
+        batch.observed_mask[key][rows] &= keep[:, None, :]
+
+
+class _SparseSimulator(pfn.Simulator):
+    def stream(self, batch_size, seed=0, group_size=16, prefetch=0):
+        rng = np.random.default_rng([seed, 1])
+        for batch in super().stream(batch_size, seed, group_size, prefetch):
+            thin(batch, rng, training=True)
+            yield batch
+
+    def _identity(self):
+        simulate, declared = super()._identity()
+        return simulate, (*declared, "sparse-quarter-v1")
+
+
+def source(*, total, entities=12, logit=False, sparse=False):
+    if sparse and not logit:
+        raise ValueError("sparse training requires log-odds targets")
+
     def simulate(rng):
         m = rng.choice([0.25, 0.75])
         p = rng.beta(8 * m, 8 * (1 - m), size=entities)
@@ -61,14 +103,17 @@ def source(*, total, entities=12):
         )
         if total:
             result[TOTAL] = _feature(n, present)
+        if logit:
+            return {**result, LOGIT: np.log(p) - np.log1p(-p)}
         return {**result, "p": p}
 
-    return pfn.Simulator(
+    simulator = _SparseSimulator if sparse else pfn.Simulator
+    return simulator(
         simulate,
         sizes={},
         observed=[*FIELDS, TOTAL] if total else FIELDS,
-        targets=["p"],
-        kinds=_kinds(total),
+        targets=[LOGIT if logit else "p"],
+        kinds=_kinds(total, logit),
         observed_mask=_mask,
     )
 
@@ -122,7 +167,7 @@ def _records(panel):
     return y, n, success, present
 
 
-def inputs(panel, *, total):
+def inputs(panel, *, total, logit=False):
     """Build an observation-only batch; ignore any cached total, even if present."""
     y, n, success, present = _records(panel)
     observed = _fields(y, n)
@@ -133,33 +178,54 @@ def inputs(panel, *, total):
         {},
         panel.row_mask,
         panel.entity_mask,
-        _kinds(total),
+        _kinds(total, logit),
         observed_mask={k: v[None] for k, v in _fields(success, present).items()},
     )
 
 
-def predict(net, panel, *, total, draws=512, **kwargs):
-    """Return joint draws (draw, entity) on the supplied grid, including padding."""
+def probabilities(logits):
+    """Invert each finite draw without disguising nonfinite inputs as endpoints."""
+    z = np.asarray(logits, dtype=np.float64)
+    valid = np.isfinite(z)
+    result = z.copy()
+    np.logaddexp(0, -z, out=result, where=valid)
+    np.negative(result, out=result, where=valid)
+    return np.exp(result, out=result, where=valid)
+
+
+def native_draws(net, panel, *, total, logit=False, draws=512, **kwargs):
+    """Return joint draws in the bundle's declared target coordinates."""
+    target = LOGIT if logit else "p"
     spec = net.spec
     names = [TOTAL, *FIELDS] if total else FIELDS
     if (
         spec.inputs != names
         or sorted(spec.observed) != sorted(names)
-        or spec.targets != ["p"]
-        or spec.kinds != _kinds(total)
+        or spec.targets != [target]
+        or spec.kinds != _kinds(total, logit)
         or spec.units
         or spec.model.get("repeated") != RECORDS
     ):
         raise ValueError("incompatible binomial bundle schema")
-    batch = inputs(panel, total=total)
+    batch = inputs(panel, total=total, logit=logit)
     if batch.row_mask.all() and batch.entity_mask.all():
         return net.predict(
             {k: v[0] for k, v in batch.observed.items()},
             observed_mask={k: v[0] for k, v in batch.observed_mask.items()},
             draws=draws,
             **kwargs,
-        )["p"]
-    return net.sample(batch, draws=draws, **kwargs)["p"][0]
+        )[target]
+    return net.sample(batch, draws=draws, **kwargs)[target][0]
+
+
+def predict(net, panel, *, total, logit=False, draws=512, **kwargs):
+    """Return joint probability draws (draw, entity), with zero padding."""
+    values = native_draws(net, panel, total=total, logit=logit, draws=draws, **kwargs)
+    if not logit:
+        return values
+    result = probabilities(values)
+    result[:, ~panel.entity_mask[0]] = 0
+    return result
 
 
 def _log_beta(a, b):
